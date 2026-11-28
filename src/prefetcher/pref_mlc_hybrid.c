@@ -11,12 +11,15 @@
 #include "memory/memory.param.h"
 #include "prefetcher/pref.param.h"
 #include "prefetcher/pref_common.h"
+#include "prefetcher/pref_line_address.h"
 #include "prefetcher/pref_mlc_hybrid.h"
 
-#define HYBRID_KEY_BITS 42
-#define HYBRID_PHYS_LINE_BITS 36
-#define HYBRID_KEY_MASK ((UINT64_C(1) << HYBRID_KEY_BITS) - 1)
-#define HYBRID_PHYS_LINE_MASK ((UINT64_C(1) << HYBRID_PHYS_LINE_BITS) - 1)
+#define HYBRID_KEY_BITS 64
+#define HYBRID_DELINQ_SIZE 12
+#define HYBRID_DELINQ_LRU 87
+#define HYBRID_MARKOV_SIZE 11
+#define HYBRID_MARKOV_CONF 80
+#define HYBRID_MARKOV_LRU 82
 #define HYBRID_BOP_RR_ENTRIES 256
 #define HYBRID_BOP_OFFSETS 46
 #define HYBRID_DELINQ_SETS 64
@@ -35,8 +38,8 @@ static uint8_t mlc_bop_scores[HYBRID_BOP_OFFSETS][2] = {
     {0xfc, 0}, {0xfb, 0}, {0xfa, 0}, {0xf8, 0}, {0xf7, 0}, {0xf6, 0}, {0xf4, 0}, {0xf1, 0}, {0xf0, 0}, {0xee, 0},
     {0xec, 0}, {0xe8, 0}, {0xe7, 0}, {0xe5, 0}, {0xe2, 0}, {0xe0, 0}};
 static uint8_t mlc_bop_state[3];
-static uint8_t mlc_delinq_pc[HYBRID_DELINQ_SETS * HYBRID_DELINQ_WAYS][9];
-static uint8_t mlc_markov[HYBRID_MARKOV_SETS * HYBRID_MARKOV_WAYS][8];
+static uint8_t mlc_delinq_pc[HYBRID_DELINQ_SETS * HYBRID_DELINQ_WAYS][HYBRID_DELINQ_SIZE];
+static uint8_t mlc_markov[HYBRID_MARKOV_SETS * HYBRID_MARKOV_WAYS][HYBRID_MARKOV_SIZE];
 static uint8_t mlc_ppf_weights[4][1024];
 static uint8_t mlc_ppf_trk[HYBRID_PPF_TRACK_ENTRIES][5];
 static uint8_t mlc_sms_agt[HYBRID_SMS_AGT_ENTRIES][10];
@@ -74,15 +77,11 @@ static uint64_t hybrid_hash(uint64_t value) {
 }
 
 static uint64_t hybrid_line_key(Addr address) {
-  uns proc_id = (uns)get_proc_id_from_cmp_addr(address);
-  uint64_t physical_line = (address >> LOG2(MLC_LINE_SIZE)) & HYBRID_PHYS_LINE_MASK;
-  return (((uint64_t)proc_id << HYBRID_PHYS_LINE_BITS) | physical_line) & HYBRID_KEY_MASK;
+  return address >> LOG2(MLC_LINE_SIZE);
 }
 
 static Addr hybrid_line_address(uint64_t key) {
-  Addr proc_id = (Addr)(key >> HYBRID_PHYS_LINE_BITS);
-  Addr physical_line = key & HYBRID_PHYS_LINE_MASK;
-  return (proc_id << 58) | (physical_line << LOG2(MLC_LINE_SIZE));
+  return key << LOG2(MLC_LINE_SIZE);
 }
 
 static Addr hybrid_queue_line_index(uint64_t key) {
@@ -131,12 +130,12 @@ static void hybrid_bop_reset_scores(void) {
 static void hybrid_bop_process(uint64_t line, Addr pc, uns8 proc_id) {
   uns phase = (uns)hybrid_get_bits(mlc_bop_state, 16, 6);
   int candidate_offset = hybrid_bop_offset(phase);
-  int64_t previous_line = (int64_t)line - candidate_offset;
+  uint64_t previous_line;
   Flag update_best = FALSE;
   Flag reset_scores = FALSE;
 
-  if (previous_line >= 0 && (uint64_t)previous_line <= HYBRID_KEY_MASK &&
-      hybrid_bop_rr_contains((uint64_t)previous_line)) {
+  if (pref_line_add_offset(line, LOG2(MLC_LINE_SIZE), -candidate_offset, &previous_line) &&
+      hybrid_bop_rr_contains(previous_line)) {
     uint8_t score = hybrid_score(phase);
     if (score < 31) {
       score++;
@@ -173,9 +172,9 @@ static void hybrid_bop_process(uint64_t line, Addr pc, uns8 proc_id) {
   }
 
   int best_offset = hybrid_bop_best_offset();
-  int64_t rr_line = (int64_t)line - best_offset;
-  if (rr_line >= 0 && (uint64_t)rr_line <= HYBRID_KEY_MASK)
-    hybrid_bop_rr_insert((uint64_t)rr_line);
+  uint64_t rr_line;
+  if (pref_line_add_offset(line, LOG2(MLC_LINE_SIZE), -best_offset, &rr_line))
+    hybrid_bop_rr_insert(rr_line);
 
   uns selected[2] = {HYBRID_BOP_OFFSETS, HYBRID_BOP_OFFSETS};
   for (uns rank = 0; rank < 2; rank++) {
@@ -193,22 +192,21 @@ static void hybrid_bop_process(uint64_t line, Addr pc, uns8 proc_id) {
       if (selected[rank] >= HYBRID_BOP_OFFSETS)
         continue;
       int offset = hybrid_bop_offset(selected[rank]);
-      int64_t predicted_line = (int64_t)line + offset;
-      if (predicted_line >= 0 && (uint64_t)predicted_line <= HYBRID_KEY_MASK)
-        hybrid_issue_raw((uint64_t)predicted_line, proc_id);
+      uint64_t predicted_line;
+      if (pref_line_add_offset(line, LOG2(MLC_LINE_SIZE), offset, &predicted_line))
+        hybrid_issue_raw(predicted_line, proc_id);
     }
   } else if (best_offset) {
-    int64_t predicted_line = (int64_t)line + best_offset;
-    if (predicted_line >= 0 && (uint64_t)predicted_line <= HYBRID_KEY_MASK)
-      hybrid_issue_raw((uint64_t)predicted_line, proc_id);
+    uint64_t predicted_line;
+    if (pref_line_add_offset(line, LOG2(MLC_LINE_SIZE), best_offset, &predicted_line))
+      hybrid_issue_raw(predicted_line, proc_id);
   }
   if (reset_scores)
     hybrid_bop_reset_scores();
   (void)pc;
 }
 
-static void hybrid_lru_touch(uint8_t* table, uns set_base, uns ways, uns selected, uns lru_offset) {
-  uns entry_size = lru_offset == 65 ? 9 : 8;
+static void hybrid_lru_touch(uint8_t* table, uns set_base, uns ways, uns selected, uns entry_size, uns lru_offset) {
   uint8_t* selected_entry = table + set_base + selected * entry_size;
   uint8_t old_rank = (uint8_t)hybrid_get_bits(selected_entry, lru_offset, 2);
   for (uns way = 0; way < ways; way++) {
@@ -226,20 +224,21 @@ static uns hybrid_find_delinq_pc(Addr pc, Flag insert, uint64_t line_key) {
   uint64_t hash = hybrid_hash(pc);
   uns set = (uns)(hash & (HYBRID_DELINQ_SETS - 1));
   uint16_t tag = (uint16_t)((hash >> 6) & 0xffff);
-  uns set_base = set * HYBRID_DELINQ_WAYS * 9;
+  uns set_base = set * HYBRID_DELINQ_WAYS * HYBRID_DELINQ_SIZE;
   uns victim = 0;
   uint8_t oldest = 3;
 
   for (uns way = 0; way < HYBRID_DELINQ_WAYS; way++) {
     uint8_t* entry = mlc_delinq_pc[set * HYBRID_DELINQ_WAYS + way];
     if (hybrid_get_bits(entry, 0, 1) && hybrid_get_bits(entry, 1, 16) == tag) {
-      hybrid_lru_touch(&mlc_delinq_pc[0][0], set_base, HYBRID_DELINQ_WAYS, way, 65);
+      hybrid_lru_touch(&mlc_delinq_pc[0][0], set_base, HYBRID_DELINQ_WAYS, way, HYBRID_DELINQ_SIZE,
+                       HYBRID_DELINQ_LRU);
       return set * HYBRID_DELINQ_WAYS + way;
     }
     if (!hybrid_get_bits(entry, 0, 1))
       victim = way;
-    else if (hybrid_get_bits(entry, 65, 2) <= oldest) {
-      oldest = (uint8_t)hybrid_get_bits(entry, 65, 2);
+    else if (hybrid_get_bits(entry, HYBRID_DELINQ_LRU, 2) <= oldest) {
+      oldest = (uint8_t)hybrid_get_bits(entry, HYBRID_DELINQ_LRU, 2);
       victim = way;
     }
   }
@@ -247,12 +246,13 @@ static uns hybrid_find_delinq_pc(Addr pc, Flag insert, uint64_t line_key) {
     return HYBRID_DELINQ_SETS * HYBRID_DELINQ_WAYS;
 
   uint8_t* entry = mlc_delinq_pc[set * HYBRID_DELINQ_WAYS + victim];
-  memset(entry, 0, 9);
+  memset(entry, 0, HYBRID_DELINQ_SIZE);
   hybrid_set_bits(entry, 0, 1, 1);
   hybrid_set_bits(entry, 1, 16, tag);
   hybrid_set_bits(entry, 17, 6, 1);
   hybrid_set_bits(entry, 23, HYBRID_KEY_BITS, line_key);
-  hybrid_lru_touch(&mlc_delinq_pc[0][0], set_base, HYBRID_DELINQ_WAYS, victim, 65);
+  hybrid_lru_touch(&mlc_delinq_pc[0][0], set_base, HYBRID_DELINQ_WAYS, victim, HYBRID_DELINQ_SIZE,
+                   HYBRID_DELINQ_LRU);
   return set * HYBRID_DELINQ_WAYS + victim;
 }
 
@@ -271,34 +271,36 @@ static void hybrid_markov_train(uint64_t prev_line, uint64_t curr_line) {
     uint8_t* entry = mlc_markov[set * HYBRID_MARKOV_WAYS + way];
     if (hybrid_get_bits(entry, 0, 1) && hybrid_get_bits(entry, 1, 15) == tag) {
       uint64_t predicted = hybrid_get_bits(entry, 16, HYBRID_KEY_BITS);
-      uint8_t confidence = (uint8_t)hybrid_get_bits(entry, 58, 2);
+      uint8_t confidence = (uint8_t)hybrid_get_bits(entry, HYBRID_MARKOV_CONF, 2);
       if (predicted == curr_line) {
         if (confidence < 3)
-          hybrid_set_bits(entry, 58, 2, confidence + 1);
+          hybrid_set_bits(entry, HYBRID_MARKOV_CONF, 2, confidence + 1);
       } else if (confidence) {
         confidence--;
-        hybrid_set_bits(entry, 58, 2, confidence);
+        hybrid_set_bits(entry, HYBRID_MARKOV_CONF, 2, confidence);
         if (!confidence)
           hybrid_set_bits(entry, 16, HYBRID_KEY_BITS, curr_line);
       }
-      hybrid_lru_touch(&mlc_markov[0][0], set * HYBRID_MARKOV_WAYS * 8, HYBRID_MARKOV_WAYS, way, 60);
+      hybrid_lru_touch(&mlc_markov[0][0], set * HYBRID_MARKOV_WAYS * HYBRID_MARKOV_SIZE, HYBRID_MARKOV_WAYS,
+                       way, HYBRID_MARKOV_SIZE, HYBRID_MARKOV_LRU);
       return;
     }
     if (!hybrid_get_bits(entry, 0, 1))
       victim = way;
-    else if (hybrid_get_bits(entry, 60, 2) <= oldest) {
-      oldest = (uint8_t)hybrid_get_bits(entry, 60, 2);
+    else if (hybrid_get_bits(entry, HYBRID_MARKOV_LRU, 2) <= oldest) {
+      oldest = (uint8_t)hybrid_get_bits(entry, HYBRID_MARKOV_LRU, 2);
       victim = way;
     }
   }
 
   uint8_t* entry = mlc_markov[set * HYBRID_MARKOV_WAYS + victim];
-  memset(entry, 0, 8);
+  memset(entry, 0, HYBRID_MARKOV_SIZE);
   hybrid_set_bits(entry, 0, 1, 1);
   hybrid_set_bits(entry, 1, 15, tag);
   hybrid_set_bits(entry, 16, HYBRID_KEY_BITS, curr_line);
-  hybrid_set_bits(entry, 58, 2, 1);
-  hybrid_lru_touch(&mlc_markov[0][0], set * HYBRID_MARKOV_WAYS * 8, HYBRID_MARKOV_WAYS, victim, 60);
+  hybrid_set_bits(entry, HYBRID_MARKOV_CONF, 2, 1);
+  hybrid_lru_touch(&mlc_markov[0][0], set * HYBRID_MARKOV_WAYS * HYBRID_MARKOV_SIZE, HYBRID_MARKOV_WAYS,
+                   victim, HYBRID_MARKOV_SIZE, HYBRID_MARKOV_LRU);
 }
 
 static Flag hybrid_markov_lookup(uint64_t trigger_line, uint64_t* predicted_line, uns min_confidence) {
@@ -307,9 +309,10 @@ static Flag hybrid_markov_lookup(uint64_t trigger_line, uint64_t* predicted_line
   for (uns way = 0; way < HYBRID_MARKOV_WAYS; way++) {
     uint8_t* entry = mlc_markov[set * HYBRID_MARKOV_WAYS + way];
     if (hybrid_get_bits(entry, 0, 1) && hybrid_get_bits(entry, 1, 15) == tag &&
-        hybrid_get_bits(entry, 58, 2) >= min_confidence) {
+        hybrid_get_bits(entry, HYBRID_MARKOV_CONF, 2) >= min_confidence) {
       *predicted_line = hybrid_get_bits(entry, 16, HYBRID_KEY_BITS);
-      hybrid_lru_touch(&mlc_markov[0][0], set * HYBRID_MARKOV_WAYS * 8, HYBRID_MARKOV_WAYS, way, 60);
+      hybrid_lru_touch(&mlc_markov[0][0], set * HYBRID_MARKOV_WAYS * HYBRID_MARKOV_SIZE, HYBRID_MARKOV_WAYS,
+                       way, HYBRID_MARKOV_SIZE, HYBRID_MARKOV_LRU);
       return TRUE;
     }
   }
@@ -420,6 +423,8 @@ static void hybrid_ppf_evict(uint64_t line) {
 }
 
 static void hybrid_issue_raw(uint64_t candidate_line, uns8 proc_id) {
+  if (pref_line_core(candidate_line, LOG2(MLC_LINE_SIZE)) != proc_id)
+    return;
   Addr line_index = hybrid_queue_line_index(candidate_line);
   if (line_index)
     pref_addto_umlc_req_queue(proc_id, line_index, hybrid_hwp_info->id);
@@ -498,15 +503,16 @@ static void hybrid_markov_process(uint64_t line, Addr pc, uns8 proc_id) {
 
   if (miss_count >= 2) {
     uint64_t prev_line = hybrid_get_bits(pc_entry, 23, HYBRID_KEY_BITS);
-    if (prev_line != line)
+    if (prev_line != line && pref_line_core(prev_line, LOG2(MLC_LINE_SIZE)) == proc_id)
       hybrid_markov_train(prev_line, line);
     hybrid_set_bits(pc_entry, 23, HYBRID_KEY_BITS, line);
     uint64_t predicted_line;
-    if (hybrid_markov_lookup(line, &predicted_line, 1) && predicted_line != line) {
+    if (hybrid_markov_lookup(line, &predicted_line, 1) && predicted_line != line &&
+        pref_line_core(predicted_line, LOG2(MLC_LINE_SIZE)) == proc_id) {
       hybrid_speculative_issue(predicted_line, pc, (int8_t)((predicted_line - line) & 0x3f), proc_id);
       uint64_t chained_line;
       if (hybrid_markov_lookup(predicted_line, &chained_line, 2) && chained_line != predicted_line &&
-          chained_line != line)
+          chained_line != line && pref_line_core(chained_line, LOG2(MLC_LINE_SIZE)) == proc_id)
         hybrid_speculative_issue(chained_line, pc, (int8_t)((chained_line - predicted_line) & 0x3f), proc_id);
     }
   } else {

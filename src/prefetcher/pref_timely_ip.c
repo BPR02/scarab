@@ -11,18 +11,14 @@
 #include "memory/memory.param.h"
 #include "prefetcher/pref.param.h"
 #include "prefetcher/pref_common.h"
+#include "prefetcher/pref_line_address.h"
 #include "prefetcher/pref_timely_ip.h"
 #include "dcache_stage.h"
 
 #define L1_STRIDE_ENTRIES 256
 #define L1_SMS_AGT_ENTRIES 64
 #define L1_SMS_PHT_ENTRIES 512
-#define L1_PHYS_LINE_BITS 36
-#define L1_LINE_MASK ((UINT64_C(1) << L1_PHYS_LINE_BITS) - 1)
-#define L1_PROC_SHIFT L1_PHYS_LINE_BITS
-#define L1_KEY_MASK ((UINT64_C(1) << 42) - 1)
-
-static uint8_t l1_stride[L1_STRIDE_ENTRIES][12];
+static uint8_t l1_stride[L1_STRIDE_ENTRIES][15];
 static uint8_t l1_sms_agt[L1_SMS_AGT_ENTRIES][8];
 static uint8_t l1_sms_pht[L1_SMS_PHT_ENTRIES][6];
 static HWP_Info* timely_hwp_info;
@@ -59,15 +55,7 @@ static uint16_t timely_pc_tag(Addr pc) {
 }
 
 static uint64_t timely_line_key(Addr address, uns line_shift) {
-  uns proc_id = (uns)get_proc_id_from_cmp_addr(address);
-  uint64_t physical_line = (address >> line_shift) & L1_LINE_MASK;
-  return (((uint64_t)proc_id << L1_PROC_SHIFT) | physical_line) & L1_KEY_MASK;
-}
-
-static Addr timely_line_index(uint64_t key, uns line_shift) {
-  Addr proc_id = (Addr)(key >> L1_PROC_SHIFT);
-  Addr physical_line = key & L1_LINE_MASK;
-  return (proc_id << (58 - line_shift)) | physical_line;
+  return address >> line_shift;
 }
 
 static int64_t timely_signed_delta(const uint8_t* data, uns offset) {
@@ -78,23 +66,22 @@ static int64_t timely_signed_delta(const uint8_t* data, uns offset) {
 }
 
 static Flag timely_queue_line(uint64_t line_key) {
-  Addr line_index = timely_line_index(line_key, LOG2(DCACHE_LINE_SIZE));
-  uns8 proc_id = (uns8)(line_key >> L1_PROC_SHIFT);
-  return line_index && pref_addto_dl0req_queue(proc_id, line_index, timely_hwp_info->id);
+  uns8 proc_id = (uns8)pref_line_core(line_key, LOG2(DCACHE_LINE_SIZE));
+  return line_key && pref_addto_dl0req_queue(proc_id, line_key, timely_hwp_info->id);
 }
 
 static void timely_stride_issue(uint64_t current, const uint8_t* entry, uns confidence) {
-  int64_t stride = timely_signed_delta(entry, 59);
-  uns degree = (uns)timely_get_bits(entry, 75, 2) + 1;
+  int64_t stride = timely_signed_delta(entry, 81);
+  uns degree = (uns)timely_get_bits(entry, 97, 2) + 1;
   uint64_t page_lines = 4096 / DCACHE_LINE_SIZE;
-  uint64_t current_physical = current & L1_LINE_MASK;
+  uint64_t mask = pref_line_physical_mask(LOG2(DCACHE_LINE_SIZE));
+  uint64_t current_physical = current & mask;
   uint64_t current_page = current_physical / page_lines;
   for (uns distance = 1; distance <= degree; distance++) {
-    int64_t candidate_signed = (int64_t)current + (int64_t)distance * stride;
-    if (candidate_signed < 0 || (uint64_t)candidate_signed > L1_KEY_MASK)
+    uint64_t candidate;
+    if (!pref_line_add_offset(current, LOG2(DCACHE_LINE_SIZE), (int64_t)distance * stride, &candidate))
       continue;
-    uint64_t candidate = (uint64_t)candidate_signed;
-    if (confidence < 2 && ((candidate & L1_LINE_MASK) / page_lines) != current_page)
+    if (confidence < 2 && ((candidate & mask) / page_lines) != current_page)
       continue;
     timely_queue_line(candidate);
   }
@@ -105,20 +92,23 @@ static uns timely_stride_access(uint64_t line, Addr pc) {
   uint16_t tag = timely_pc_tag(pc);
   uint8_t* entry = l1_stride[index];
   if (!timely_get_bits(entry, 0, 1) || timely_get_bits(entry, 1, 16) != tag) {
-    memset(entry, 0, 12);
+    memset(entry, 0, sizeof(l1_stride[0]));
     timely_set_bits(entry, 0, 1, 1);
     timely_set_bits(entry, 1, 16, tag);
-    timely_set_bits(entry, 17, 42, line);
-    timely_set_bits(entry, 73, 2, 0);
-    timely_set_bits(entry, 75, 2, 1);
-    timely_set_bits(entry, 77, 16, cycle_count & 0xffff);
+    timely_set_bits(entry, 17, 64, line);
+    timely_set_bits(entry, 95, 2, 0);
+    timely_set_bits(entry, 97, 2, 1);
+    timely_set_bits(entry, 99, 16, cycle_count & 0xffff);
     return 0;
   }
 
-  uint64_t previous_line = timely_get_bits(entry, 17, 42);
-  int64_t delta = (int64_t)line - (int64_t)previous_line;
-  int64_t stride = timely_signed_delta(entry, 59);
-  uns confidence = (uns)timely_get_bits(entry, 73, 2);
+  uint64_t previous_line = timely_get_bits(entry, 17, 64);
+  uint64_t mask = pref_line_physical_mask(LOG2(DCACHE_LINE_SIZE));
+  Flag same_core = pref_line_core(line, LOG2(DCACHE_LINE_SIZE)) ==
+                   pref_line_core(previous_line, LOG2(DCACHE_LINE_SIZE));
+  int64_t delta = same_core ? (int64_t)(line & mask) - (int64_t)(previous_line & mask) : 0;
+  int64_t stride = timely_signed_delta(entry, 81);
+  uns confidence = same_core ? (uns)timely_get_bits(entry, 95, 2) : 0;
   if (delta && delta >= -4096 && delta <= 4096) {
     if (delta == stride) {
       if (confidence < 3)
@@ -127,12 +117,12 @@ static uns timely_stride_access(uint64_t line, Addr pc) {
       stride = delta;
       confidence = 1;
     }
-    timely_set_bits(entry, 59, 14, (uint64_t)stride & 0x3fff);
-    timely_set_bits(entry, 73, 2, confidence);
-    timely_set_bits(entry, 75, 2, confidence >= 3 ? 3 : 1);
+    timely_set_bits(entry, 81, 14, (uint64_t)stride & 0x3fff);
+    timely_set_bits(entry, 97, 2, confidence >= 3 ? 3 : 1);
   }
-  timely_set_bits(entry, 17, 42, line);
-  timely_set_bits(entry, 77, 16, cycle_count & 0xffff);
+  timely_set_bits(entry, 95, 2, confidence);
+  timely_set_bits(entry, 17, 64, line);
+  timely_set_bits(entry, 99, 16, cycle_count & 0xffff);
   if (confidence)
     timely_stride_issue(line, entry, confidence);
   return confidence;
@@ -197,8 +187,8 @@ static void timely_access(Addr address, Addr pc, Flag miss) {
   uint64_t line = timely_line_key(address, LOG2(DCACHE_LINE_SIZE));
   uns confidence = timely_stride_access(line, pc);
   if (miss && !confidence) {
-    uint64_t next_line = line + 1;
-    if (next_line <= L1_KEY_MASK)
+    uint64_t next_line;
+    if (pref_line_add_offset(line, LOG2(DCACHE_LINE_SIZE), 1, &next_line))
       timely_queue_line(next_line);
   }
   timely_sms_update(line, pc, miss);

@@ -57,7 +57,9 @@
 #include "prefetcher/pref_2dc.h"
 #include "prefetcher/pref_ghb.h"
 #include "prefetcher/pref_markov.h"
+#include "prefetcher/pref_mlc_hybrid.h"
 #include "prefetcher/pref_phase.h"
+#include "prefetcher/pref_timely_ip.h"
 
 #include "cmp_model.h"
 #include "dcache_stage.h"
@@ -197,6 +199,13 @@ void pref_init(void) {
   for (ii = 0; ii < pref_table_size; ii++) {
     if (pref_table[ii].init_func)
       pref_table[ii].init_func(&pref_table[ii]);
+  }
+  if (PREF_TIMELY_IP_ON || PREF_MLC_HYBRID_ON) {
+    size_t l1_bytes = pref_timely_ip_table_bytes();
+    size_t mlc_bytes = pref_mlc_hybrid_table_bytes();
+    printf("Custom prefetcher tables: DCACHE %zu bytes, MLC %zu bytes, total %zu bytes\n",
+           l1_bytes, mlc_bytes, l1_bytes + mlc_bytes);
+    ASSERTM(0, l1_bytes + mlc_bytes <= 262144, "Custom prefetcher tables exceed 256 KiB\n");
   }
   qsort(pref_table, pref_table_size, sizeof(HWP), pref_compare_hwp_priority);
 
