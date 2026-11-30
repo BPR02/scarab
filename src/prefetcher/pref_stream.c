@@ -158,6 +158,13 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
     pref_stream_core[proc_id].num_tosend_vals[3] = 4;
     pref_stream_core[proc_id].num_tosend_vals[4] = 4;
     pref_stream_core[proc_id].num_tosend_vals[5] = 6;
+
+    // Initialize SACF v2 state
+    pref_stream_core[proc_id].sacf_last_sent = 0;
+    pref_stream_core[proc_id].sacf_dist_level = 1;  // distance 8
+    pref_stream_core[proc_id].sacf_deg_level = 1;   // degree 1
+    pref_stream_core[proc_id].sacf_prev_dist_vote = 0;
+    pref_stream_core[proc_id].sacf_prev_deg_vote = 0;
   }
 
   if (!PREF_STREAM_PER_CORE_ENABLE) {
@@ -191,7 +198,9 @@ void pref_stream_train(Pref_Stream* pref_stream, uns8 proc_id, Addr line_addr, A
   DEBUG(proc_id, "[DL0MISS:0x%s]ma:0x%7s mi:0x%7s\n", "L1", hexstr64(line_addr), hexstr64(line_index));
 
   if (!pref_stream_train_stream_filter(pref_stream, line_index)) {
-    if (PREF_THROTTLE_ON) {
+    if (PREF_THROTTLE_SACF_ON) {
+      pref_stream_throttle_sacf(pref_stream, proc_id);
+    } else if (PREF_THROTTLE_ON) {
       pref_stream_throttle(pref_stream, proc_id);
 
       if (PREF_STREAM_ACCPERSTREAM)
@@ -605,6 +614,52 @@ void pref_stream_throttle_fb(Pref_Stream* pref_stream, uns8 proc_id) {
     pref_stream->distance = pref_stream->pref_degree_vals[pref_stream->hwp_info->dyn_degree_core[proc_id]];
     pref_stream->num_tosend = pref_stream->num_tosend_vals[pref_stream->hwp_info->dyn_degree_core[proc_id]];
   }
+}
+
+void pref_stream_throttle_sacf(Pref_Stream* pref_stream, uns8 proc_id) {
+  HWP_Info* info = pref_stream->hwp_info;
+  
+  // Check if new prefetches have been sent since last invocation
+  if (info->sent_core[proc_id] == pref_stream->sacf_last_sent) {
+    return;
+  }
+  pref_stream->sacf_last_sent = info->sent_core[proc_id];
+
+  // Enforce sample-sufficiency check: require at least 100 useful prefetches
+  if (info->useful_core[proc_id] < 100) {
+    return;
+  }
+
+  // Compute accuracy and late ratio (from pref_common.c: late_ratio = late / hits)
+  float accuracy = pref_get_accuracy(proc_id, info->id);
+  float late_ratio = pref_get_timeliness(proc_id, info->id);  // Returns late / useful
+  
+  int dist_vote = 0, deg_vote = 0;
+
+  // Decision logic with hysteresis: votes require two consecutive agreements to apply
+  if (accuracy >= 0.60f && late_ratio > 0.15f) {
+    deg_vote = 1;   // Boost MLP (increase degree)
+  } else if (accuracy >= 0.75f && late_ratio <= 0.05f) {
+    dist_vote = 1;  // Extend distance
+  } else if (accuracy < 0.20f) {
+    dist_vote = -1;
+    deg_vote = -1;
+  }
+
+  // Apply hysteresis voting: only change levels after 2 consecutive identical votes
+  if (dist_vote == pref_stream->sacf_prev_dist_vote && dist_vote != 0) {
+    pref_stream->sacf_dist_level = MAX2(0, MIN2(2, pref_stream->sacf_dist_level + dist_vote));
+  }
+  if (deg_vote == pref_stream->sacf_prev_deg_vote && deg_vote != 0) {
+    pref_stream->sacf_deg_level = MAX2(0, MIN2(2, pref_stream->sacf_deg_level + deg_vote));
+  }
+
+  pref_stream->sacf_prev_dist_vote = dist_vote;
+  pref_stream->sacf_prev_deg_vote = deg_vote;
+
+  // Update distance and degree from level arrays (capped at index 2)
+  pref_stream->distance = pref_stream->pref_degree_vals[pref_stream->sacf_dist_level];
+  pref_stream->num_tosend = pref_stream->num_tosend_vals[pref_stream->sacf_deg_level];
 }
 
 /* TRUE when any stream instance exists (used by memory.c to gate the

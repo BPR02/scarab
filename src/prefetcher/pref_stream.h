@@ -82,6 +82,13 @@ typedef struct Pref_Stream_struct {
 
   HWP_Type type;
 
+  // SACF v2 per-core state
+  uns64 sacf_last_sent;
+  int sacf_dist_level;
+  int sacf_deg_level;
+  int sacf_prev_dist_vote;
+  int sacf_prev_deg_vote;
+
 } Pref_Stream;
 
 typedef struct {
@@ -123,6 +130,9 @@ Flag pref_stream_bw_prefetchable(uns proc_id, Addr line_addr);
 void pref_stream_throttle(Pref_Stream* pref_stream, uns8 proc_id);
 
 void pref_stream_throttle_fb(Pref_Stream* pref_stream, uns8 proc_id);
+
+// SACF v2 throttling
+void pref_stream_throttle_sacf(Pref_Stream* pref_stream, uns8 proc_id);
 
 /////////////////////////////////////////////////
 // Used when throttling for each stream separately

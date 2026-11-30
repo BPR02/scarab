@@ -52,6 +52,9 @@
 // CMP separate prefetcher for each core
 DEF_PARAM(pref_stream_per_core_enable       , PREF_STREAM_PER_CORE_ENABLE    , Flag   , Flag      ,FALSE     ,      )
 
+// SACF v2 throttling (Sample-Aware Capped Feedback)
+DEF_PARAM(pref_throttle_sacf_on             , PREF_THROTTLE_SACF_ON          , Flag   , Flag      ,FALSE     ,      )
+
 // the number of stream buffer
 DEF_PARAM(stream_buffer_n                   , STREAM_BUFFER_N                , uns    , uns       ,16        ,      ) 
      // how many prefetch is requested every miss 
