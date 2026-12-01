@@ -96,6 +96,12 @@ HWP pref_table [] = {
                   pref_mlc_hybrid_umlc_miss, pref_mlc_hybrid_umlc_hit, pref_mlc_hybrid_umlc_pref_hit,
                   NULL, NULL, NULL, NULL, pref_mlc_hybrid_umlc_cache_fill },
 
+	{ "coverage",  NULL,   		pref_coverage_init,  	NULL,
+                  NULL,
+	 	  pref_coverage_dl0_miss,	pref_coverage_dl0_hit,   	pref_coverage_dl0_pref_hit,
+          pref_coverage_umlc_miss,        		NULL,  	pref_coverage_umlc_pref_hit,   		
+	    NULL, 		NULL,    NULL  , NULL, NULL   }, 
+
     { NULL,  NULL,   		NULL,    		NULL,
                   NULL,
 		  NULL,        		NULL,      		NULL,      

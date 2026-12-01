@@ -60,6 +60,7 @@
 #include "prefetcher/pref_mlc_hybrid.h"
 #include "prefetcher/pref_phase.h"
 #include "prefetcher/pref_timely_ip.h"
+#include "prefetcher/pref_coverage_public.h"
 
 #include "cmp_model.h"
 #include "dcache_stage.h"
@@ -534,8 +535,10 @@ static Flag pref_queue_add(List* q, Pref_Mem_Req* req, Flag filter, Stat_Enum ma
 Flag pref_addto_dl0req_queue(uns8 proc_id, Addr line_index, uns8 prefetcher_id) {
   if (!line_index)  // addr = 0
     return TRUE;
+  /* Encode proc_id in high bits of line_addr */
+  Addr line_addr = (line_index << LOG2(DCACHE_LINE_SIZE)) | ((Addr)proc_id << 58);
   Pref_Mem_Req req = {.proc_id = proc_id,
-                      .line_addr = line_index << LOG2(DCACHE_LINE_SIZE),
+                      .line_addr = line_addr,
                       .line_index = line_index,
                       .prefetcher_id = prefetcher_id,
                       .rdy_cycle = cycle_count};
@@ -547,9 +550,11 @@ Flag pref_addto_dl0req_queue(uns8 proc_id, Addr line_index, uns8 prefetcher_id) 
 Flag pref_addto_umlc_req_queue(uns8 proc_id, Addr line_index, uns8 prefetcher_id) {
   if (!line_index)  // addr = 0
     return TRUE;
+  /* Encode proc_id in high bits of line_addr */
+  Addr line_addr = (line_index << LOG2(DCACHE_LINE_SIZE)) | ((Addr)proc_id << 58);
   /* Its MLC lookup resolves after the MLC's latency, as a demand's does. */
   Pref_Mem_Req req = {.proc_id = proc_id,
-                      .line_addr = line_index << LOG2(DCACHE_LINE_SIZE),
+                      .line_addr = line_addr,
                       .line_index = line_index,
                       .prefetcher_id = prefetcher_id,
                       .rdy_cycle = freq_cycle_count(FREQ_DOMAIN_L1) + MLC_CYCLES};
