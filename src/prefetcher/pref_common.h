@@ -141,11 +141,14 @@ struct HWP_struct {
   // Called on every UL1 (LLC) fill: fill_addr filled, evicted_addr kicked out
   // (0 if none), prefetch=TRUE if the filling request was a prefetch. Mirrors
   // ChampSim's *_prefetcher_cache_fill so eviction-trained prefetchers can learn.
-  // Kept LAST in HWP; pref_table.def rows set these two to NULL explicitly.
+  // Fill callbacks are kept at the end of HWP; unused callbacks are NULL.
   void (*ul1_cache_fill)(uns8 proc_id, Addr fill_addr, Flag prefetch, Addr evicted_addr, uns32 metadata);
   // Same as ul1_cache_fill but for UMLC (L2) fills. Lets an L2 prefetcher count
-  // its own fills (e.g. accuracy accounting). Kept LAST after ul1_cache_fill.
+  // its own fills (e.g. accuracy accounting).
   void (*umlc_cache_fill)(uns8 proc_id, Addr fill_addr, Flag prefetch, Addr evicted_addr, uns32 metadata);
+  // Optional completion handler for a DCACHE-targeted prefetch. Must perform the
+  // DCACHE fill itself, normally by calling dcache_fill_line().
+  Flag (*dl0_cache_fill)(Mem_Req* req);
 };
 
 /* Per core prefetching data */
@@ -194,6 +197,7 @@ void pref_done(void);
 void pref_per_core_done(uns proc_id);
 
 void pref_dl0_miss(Addr line_addr, Addr load_PC);
+void pref_trace_dl0_event(Addr line_addr, Addr load_PC, Flag miss);
 void pref_dl0_hit(Addr line_addr, Addr load_PC);
 void pref_dl0_pref_hit(uns8 proc_id, Addr line_addr, Addr load_PC, uns8 prefetcher_id);
 
@@ -213,6 +217,7 @@ void pref_ul1_pref_hit_late(uns8 proc_id, Addr line_addr, Addr load_PC, uns32 gl
 
 void pref_ul1_cache_fill(uns8 proc_id, Addr fill_addr, Flag prefetch, Addr evicted_addr, uns32 metadata);
 void pref_umlc_cache_fill(uns8 proc_id, Addr fill_addr, Flag prefetch, Addr evicted_addr, uns32 metadata);
+void pref_championship_report_table_size(void);
 
 void pref_update_levels(void); /* MLC and LLC, with their demand passes */
 void pref_update_dcache(void); /* dcache, after the dcache stage */

@@ -51,10 +51,10 @@
 
 DEF_PARAM( pref_framework_on                   , PREF_FRAMEWORK_ON                   , Flag            , Flag               , FALSE     ,    )
 DEF_PARAM( pref_trace_on                       , PREF_TRACE_ON                       , Flag            , Flag               , FALSE     ,    )
-/* The TYPE_TIMELY_IP and TYPE_MLC_HYBRID selections in the matching per-level
-   prefetcher list are still required; these switches provide an independent off
-   control for PARAMS.in and command-line configurations. */
-DEF_PARAM( pref_timely_ip_on                   , PREF_TIMELY_IP_ON                   , Flag            , Flag               , TRUE      ,    )
+/* TYPE_COVERAGE_IP and TYPE_MLC_HYBRID must be selected in the matching
+   per-level list; these switches provide independent off controls.
+   TYPE_COVERAGE_IP replaces the former TYPE_TIMELY_IP selection. */
+DEF_PARAM( pref_coverage_ip_on                 , PREF_COVERAGE_IP_ON                 , Flag            , Flag               , TRUE      ,    )
 DEF_PARAM( pref_mlc_hybrid_on                  , PREF_MLC_HYBRID_ON                  , Flag            , Flag               , TRUE      ,    )
 /* Instance-based prefetcher configuration. Each list declares the prefetcher
    instances trained by that cache level's hits/misses, as comma-separated

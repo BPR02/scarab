@@ -55,12 +55,11 @@
 #include "prefetcher//pref_stridepc.h"
 #include "prefetcher/l2l1pref.h"
 #include "prefetcher/pref_2dc.h"
+#include "prefetcher/pref_coverage_ip.h"
 #include "prefetcher/pref_ghb.h"
 #include "prefetcher/pref_markov.h"
-#include "prefetcher/pref_mlc_hybrid.h"
 #include "prefetcher/pref_phase.h"
-#include "prefetcher/pref_timely_ip.h"
-#include "prefetcher/pref_coverage_public.h"
+#include "prefetcher/pref_mlc_hybrid.h"
 
 #include "cmp_model.h"
 #include "dcache_stage.h"
@@ -115,6 +114,14 @@ static Pref_Level_Cfg* pref_level_cfg;  // [pref_table_size][PREF_TRAIN_LEVEL_NU
 static Pref_Level_Cfg* pref_level_cfg_entry(uns8 id, Pref_Train_Level lvl) {
   return &pref_level_cfg[id * PREF_TRAIN_LEVEL_NUM + lvl];
 }
+
+static HWP* pref_find_hwp_by_id(uns8 id) {
+  for (int i = 0; i < pref_table_size; i++) {
+    if (pref_table[i].hwp_info->id == id)
+      return &pref_table[i];
+  }
+  return NULL;
+}
 /***************************************************************************************/
 /* supporting functions */
 
@@ -142,6 +149,8 @@ void pref_init(void) {
 
   if (!PREF_FRAMEWORK_ON)
     return;
+
+  pref_championship_report_table_size();
 
   pref.cores_array = (HWP_Core*)calloc(NUM_CORES, sizeof(HWP_Core));
   pref.cores = (HWP_Core**)calloc(NUM_CORES, sizeof(HWP_Core*));
@@ -200,13 +209,6 @@ void pref_init(void) {
   for (ii = 0; ii < pref_table_size; ii++) {
     if (pref_table[ii].init_func)
       pref_table[ii].init_func(&pref_table[ii]);
-  }
-  if (PREF_TIMELY_IP_ON || PREF_MLC_HYBRID_ON) {
-    size_t l1_bytes = pref_timely_ip_table_bytes();
-    size_t mlc_bytes = pref_mlc_hybrid_table_bytes();
-    printf("Custom prefetcher tables: DCACHE %zu bytes, MLC %zu bytes, total %zu bytes\n",
-           l1_bytes, mlc_bytes, l1_bytes + mlc_bytes);
-    ASSERTM(0, l1_bytes + mlc_bytes <= 262144, "Custom prefetcher tables exceed 256 KiB\n");
   }
   qsort(pref_table, pref_table_size, sizeof(HWP), pref_compare_hwp_priority);
 
@@ -276,6 +278,17 @@ void pref_done(void) {
 }
 
 // FIXME LATER
+void pref_trace_dl0_event(Addr line_addr, Addr load_PC, Flag miss) {
+  if (!PREF_FRAMEWORK_ON || !PREF_TRACE_ON)
+    return;
+
+  fprintf(PREF_TRACE_OUT, "%s \t %s \t %s \t %s\n", hexstr64s(cycle_count), hexstr64s(load_PC),
+          hexstr64s(line_addr), "DL0_ACCESS");
+  if (miss)
+    fprintf(PREF_TRACE_OUT, "%s \t %s \t %s \t %s\n", hexstr64s(cycle_count), hexstr64s(load_PC),
+            hexstr64s(line_addr), "DL0_MISS");
+}
+
 void pref_dl0_miss(Addr line_addr, Addr load_PC) {
   int ii;
   if (!PREF_FRAMEWORK_ON)
@@ -332,9 +345,12 @@ void pref_umlc_miss(uns8 proc_id, Addr line_addr, Addr load_PC, uns32 global_his
     return;
 
   // IGNORE BELOW
-  if (PREF_TRACE_ON)
+  if (PREF_TRACE_ON) {
+    fprintf(PREF_TRACE_OUT, "%s \t %s \t %s \t %s\n", hexstr64s(cycle_count), hexstr64s(load_PC),
+            hexstr64s(line_addr), "UMLC_ACCESS");
     fprintf(PREF_TRACE_OUT, "%s \t %s \t %s \t %s\n", hexstr64s(cycle_count), hexstr64s(load_PC), hexstr64s(line_addr),
             "UMLC_MISS");
+  }
 
   // UPDATE prefpolbv reset entry
   if (PREF_POLBV_ON) {
@@ -355,9 +371,12 @@ void pref_umlc_hit(uns8 proc_id, Addr line_addr, Addr load_PC, uns32 global_hist
     return;
   if (!MLC_PRESENT)
     return;
-  if (PREF_TRACE_ON)
+  if (PREF_TRACE_ON) {
+    fprintf(PREF_TRACE_OUT, "%s \t %s \t %s \t %s\n", hexstr64s(cycle_count), hexstr64s(load_PC),
+            hexstr64s(line_addr), "UMLC_ACCESS");
     fprintf(PREF_TRACE_OUT, "%s \t %s \t %s \t %s\n", hexstr64s(cycle_count), hexstr64s(0), hexstr64s(line_addr),
             "UMLC_HIT");
+  }
 
   for (ii = 0; ii < pref_table_size; ii++) {
     if (pref_table[ii].hwp_info->enabled && pref_table[ii].umlc_hit_func &&
@@ -509,6 +528,15 @@ void pref_umlc_cache_fill(uns8 proc_id, Addr fill_addr, Flag prefetch, Addr evic
   }
 }
 
+void pref_championship_report_table_size(void) {
+  size_t dcache_bytes = pref_coverage_ip_table_bytes();
+  size_t mlc_bytes = pref_mlc_hybrid_table_bytes();
+  size_t total_bytes = dcache_bytes + mlc_bytes;
+  printf("Championship prefetcher tables: DCACHE=%zu MLC=%zu total=%zu bytes\n", dcache_bytes, mlc_bytes,
+         total_bytes);
+  ASSERTM(0, total_bytes <= 262144, "Championship prefetcher tables exceed 262144 bytes: %zu\n", total_bytes);
+}
+
 /* Adds a prefetch to a level's queue. With filter on, a line already queued is dropped
    as matched; a full queue drops the new prefetch, or with overwrite its oldest one. */
 static Flag pref_queue_add(List* q, Pref_Mem_Req* req, Flag filter, Stat_Enum matched_stat, uns cap,
@@ -535,10 +563,8 @@ static Flag pref_queue_add(List* q, Pref_Mem_Req* req, Flag filter, Stat_Enum ma
 Flag pref_addto_dl0req_queue(uns8 proc_id, Addr line_index, uns8 prefetcher_id) {
   if (!line_index)  // addr = 0
     return TRUE;
-  /* Encode proc_id in high bits of line_addr */
-  Addr line_addr = (line_index << LOG2(DCACHE_LINE_SIZE)) | ((Addr)proc_id << 58);
   Pref_Mem_Req req = {.proc_id = proc_id,
-                      .line_addr = line_addr,
+                      .line_addr = line_index << LOG2(DCACHE_LINE_SIZE),
                       .line_index = line_index,
                       .prefetcher_id = prefetcher_id,
                       .rdy_cycle = cycle_count};
@@ -550,11 +576,9 @@ Flag pref_addto_dl0req_queue(uns8 proc_id, Addr line_index, uns8 prefetcher_id) 
 Flag pref_addto_umlc_req_queue(uns8 proc_id, Addr line_index, uns8 prefetcher_id) {
   if (!line_index)  // addr = 0
     return TRUE;
-  /* Encode proc_id in high bits of line_addr */
-  Addr line_addr = (line_index << LOG2(DCACHE_LINE_SIZE)) | ((Addr)proc_id << 58);
   /* Its MLC lookup resolves after the MLC's latency, as a demand's does. */
   Pref_Mem_Req req = {.proc_id = proc_id,
-                      .line_addr = line_addr,
+                      .line_addr = line_index << LOG2(DCACHE_LINE_SIZE),
                       .line_index = line_index,
                       .prefetcher_id = prefetcher_id,
                       .rdy_cycle = freq_cycle_count(FREQ_DOMAIN_L1) + MLC_CYCLES};
@@ -730,6 +754,16 @@ static void pref_drain_queue(uns proc_id, List* q, Destination dest) {
     if (cycle_count < pf->rdy_cycle)
       break;
 
+    Flag route_to_ul1 = to_ul1;
+    Flag (*request_fill)(Mem_Req*) = fill;
+    if (dest == DEST_DCACHE) {
+      HWP* hwp = pref_find_hwp_by_id(pf->prefetcher_id);
+      if (hwp && hwp->dl0_cache_fill) {
+        request_fill = hwp->dl0_cache_fill;
+        route_to_ul1 = FALSE;
+      }
+    }
+
     Flag hit = FALSE;
     if (!pf->probed && !mem_pref_probe(proc_id, dest, pf->line_addr, &hit))
       continue; /* a demand took this bank */
@@ -738,7 +772,7 @@ static void pref_drain_queue(uns proc_id, List* q, Destination dest) {
     if (hit) {
       STAT_EVENT(proc_id, drop_stat);
       done = TRUE;
-    } else if (to_ul1) {
+    } else if (route_to_ul1) {
       pf->probed = TRUE;
       done = pref_addto_ul1req_queue(proc_id, pf->line_index, pf->prefetcher_id);
       STAT_EVENT(0, done ? sent_stat : stall_stat);
@@ -755,7 +789,7 @@ static void pref_drain_queue(uns proc_id, List* q, Destination dest) {
       /* Without a memory model there is nothing to send to, so drop it rather than
          hold a slot no one will ever free. */
       done = model->mem != MODEL_MEM ||
-             new_mem_req(MRT_DPRF, proc_id, pf->line_addr, line_size, delay, NULL, fill, unique_count, &info);
+             new_mem_req(MRT_DPRF, proc_id, pf->line_addr, line_size, delay, NULL, request_fill, unique_count, &info);
       STAT_EVENT(0, done ? sent_stat : stall_stat);
       if (!done)
         break; /* no MSHR this cycle: the rest of the queue waits behind it */

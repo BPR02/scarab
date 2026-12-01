@@ -598,6 +598,9 @@ static inline Flag dcache_miss_new_mem_req(Op* op, Addr line_addr, Mem_Req_Type 
 }
 
 static inline void dcache_cacheline_hit(Op* op, Addr line_addr, Dcache_Data* line) {
+  if (PREF_TRACE_ON && op->uop->mem_type == MEM_LD)
+    pref_trace_dl0_event(line_addr, op->inst->addr, FALSE);
+
   /* prefetching handle */
   if (PREF_FRAMEWORK_ON && (PREF_UPDATE_ON_WRONGPATH || !op->off_path)) {
     // if framework is on use new prefetcher. otherwise old one
@@ -664,6 +667,7 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
     case MEM_LD:
       // scan the store forwarding buffer
       if (scan_stores(op->oracle_info.va, op->oracle_info.mem_size)) {
+        pref_trace_dl0_event(line_addr, op->inst->addr, FALSE);
         if (!op->off_path) {
           STAT_EVENT(op->proc_id, DCACHE_ST_BUFFER_HIT);
           STAT_EVENT(op->proc_id, DCACHE_ST_BUFFER_HIT_ONPATH);
@@ -684,6 +688,8 @@ static inline void dcache_cacheline_miss(Op* op, Addr line_addr) {
         STAT_EVENT(op->proc_id, DCACHE_MISS_WAITMEM);
         break;
       }
+
+      pref_trace_dl0_event(line_addr, op->inst->addr, TRUE);
 
       if (PREF_UPDATE_ON_WRONGPATH || !op->off_path) {
         pref_dl0_miss(line_addr, op->inst->addr);
